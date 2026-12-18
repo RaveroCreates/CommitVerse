@@ -100,31 +100,70 @@ export async function scanUsage({ search, readRaw, now = () => new Date().toISOS
     method: 'Public indexed profile READMEs with verified CommitVerse SVG embeds' };
 }
 
-async function fetchWithRetry(url, options, allowMissing = false) {
+export class GitHubRateLimitError extends Error {}
+
+export async function fetchWithRetry(url, options, allowMissing = false,
+    { request = fetch, sleep = pause, now = Date.now } = {}) {
   for (let attempt = 0; attempt < 4; attempt++) {
-    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(25000) });
+    const response = await request(url, { ...options, signal: AbortSignal.timeout(25000) });
     if (allowMissing && response.status === 404) return null;
     if (response.ok) return response;
-    if ([403, 429, 502, 503, 504].includes(response.status) && attempt < 3) {
-      const retry = Number(response.headers.get('retry-after')) || 0;
-      const reset = Number(response.headers.get('x-ratelimit-reset')) || 0;
-      const wait = Math.max(3000 * (attempt + 1), retry * 1000,
-        response.headers.get('x-ratelimit-remaining') === '0' ? reset * 1000 - Date.now() + 2000 : 0);
-      if (wait > 90000) throw Error('GitHub code search is unavailable for the current token or its rate limit exceeds the retry window. Configure a read-only COMMITVERSE_SEARCH_TOKEN in repository Actions secrets and rerun the scan.');
-      await pause(wait); continue;
+    const remaining = response.headers.get('x-ratelimit-remaining');
+    const retryAfter = response.headers.get('retry-after');
+    const message = response.status === 403 ? await response.text() : '';
+    const limited = response.status === 429 || (response.status === 403 &&
+      (remaining === '0' || retryAfter !== null || /rate.limit|abuse detection/i.test(message)));
+    if (limited) {
+      // Honor GitHub's cooldown; a secondary limit without headers needs >=60 seconds.
+      const seconds = retryAfter === null ? NaN : Number(retryAfter);
+      const retryAt = Number.isFinite(seconds) ? seconds * 1000 :
+        retryAfter ? Date.parse(retryAfter) - now() : NaN;
+      const reset = Number(response.headers.get('x-ratelimit-reset'));
+      const resetWait = remaining === '0' && reset > 0 ? reset * 1000 - now() + 2000 : 0;
+      const wait = Math.max(Number.isFinite(retryAt) ? retryAt + 1000 : 60000 * 2 ** attempt,
+        resetWait, 1000);
+      if (attempt === 3 || wait > 240000) {
+        throw new GitHubRateLimitError('GitHub API rate limit (HTTP ' + response.status + '); scan deferred.');
+      }
+      console.warn('GitHub API rate limited; retrying in ' + Math.ceil(wait / 1000) + ' seconds.');
+      await sleep(wait);
+      continue;
+    }
+    if ([502, 503, 504].includes(response.status) && attempt < 3) {
+      await sleep(3000 * 2 ** attempt);
+      continue;
     }
     throw Error('GitHub request failed: HTTP ' + response.status);
   }
 }
+
+// Never publish a partial or zero snapshot just because a request was throttled.
+export async function refreshUsage({ search, readRaw, writeSnapshot, warn = console.warn }) {
+  try {
+    const snapshot = await scanUsage({ search, readRaw });
+    await writeSnapshot(snapshot);
+    return snapshot;
+  } catch (error) {
+    if (!(error instanceof GitHubRateLimitError)) throw error;
+    warn('::warning::' + error.message +
+      ' Keeping the last successful usage.json unchanged. Check COMMITVERSE_SEARCH_TOKEN if this persists.');
+    return null;
+  }
+}
+
 async function main() {
   const token = process.env.COMMITVERSE_SEARCH_TOKEN || process.env.GITHUB_TOKEN;
   if (!token) throw Error('GitHub code search requires an authenticated token');
+  let nextSearchAt = 0;
   const search = async (q, page) => {
+    // Pace code-search requests to stay below the 10-per-minute search quota.
+    await pause(Math.max(0, nextSearchAt - Date.now()));
     const url = new URL('https://api.github.com/search/code');
     url.search = new URLSearchParams({ q, page: String(page), per_page: '100' });
     const response = await fetchWithRetry(url, { headers: {
       Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'CommitVerse-public-usage' } });
+    nextSearchAt = Date.now() + 6500;
     const result = await response.json();
     // GitHub allows only a small number of code search requests per minute.
     if (Number(response.headers.get('x-ratelimit-remaining')) === 0 &&
@@ -140,8 +179,8 @@ async function main() {
       { headers: { 'User-Agent': 'CommitVerse-public-usage' } }, true);
     return response ? response.text() : null;
   };
-  const snapshot = await scanUsage({ search, readRaw });
-  await writeFile(new URL('../usage.json', import.meta.url), JSON.stringify(snapshot, null, 2) + '\n');
-  console.log('Usage snapshot: ' + snapshot.profiles + ' public profiles, ' + JSON.stringify(snapshot.themes));
+  const snapshot = await refreshUsage({ search, readRaw, writeSnapshot: data =>
+    writeFile(new URL('../usage.json', import.meta.url), JSON.stringify(data, null, 2) + '\n') });
+  if (snapshot) console.log('Usage snapshot: ' + snapshot.profiles + ' public profiles, ' + JSON.stringify(snapshot.themes));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
