@@ -1,15 +1,15 @@
 {
   "schema": 1,
   "status": "ready",
-  "updatedAt": "2026-12-09T19:23:11.490Z",
-  "profiles": 0,
+  "updatedAt": "2026-12-18T15:46:08.799Z",
+  "profiles": 1,
   "themes": {
     "snake": 0,
     "muncher": 0,
     "knight": 0,
     "miner": 0,
     "factory": 0,
-    "garden": 0,
+    "garden": 1,
     "singularity": 0
   },
   "partial": false,
